@@ -283,9 +283,15 @@
   cursor: pointer;
 }
 
-.cmm-body {
+.cmm-scroll-container {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.cmm-body {
   padding: 14px 18px;
   display: flex;
   flex-direction: column;
@@ -559,6 +565,8 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
 }
 
 .cmm-upload-item {
@@ -603,4 +611,38 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.cmm-list-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #8b949e;
+  font-weight: 600;
+}
+
+.cmm-btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 5px;
+}
+
+.cmm-dismiss-btn {
+  border: none;
+  background: transparent;
+  color: #8b949e;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 4px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.cmm-dismiss-btn:hover {
+  color: #e6edf3;
+  background: rgba(255, 255, 255, 0.08);
 }

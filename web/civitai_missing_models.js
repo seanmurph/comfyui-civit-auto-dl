@@ -35,6 +35,23 @@ function escapeHtml(str) {
     .replace(/'/g, "&#39;");
 }
 
+function extractDroppedFiles(dataTransfer) {
+  if (!dataTransfer) return [];
+  const files = [];
+  if (dataTransfer.items && dataTransfer.items.length) {
+    for (const item of Array.from(dataTransfer.items)) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+  }
+  if (!files.length && dataTransfer.files && dataTransfer.files.length) {
+    files.push(...Array.from(dataTransfer.files));
+  }
+  return files;
+}
+
 class CivitAIMissingModelsUI {
   constructor() {
     this.status = {
@@ -48,7 +65,10 @@ class CivitAIMissingModelsUI {
     this.jobsByModelKey = new Map(); // `${folder}::${filename.toLowerCase()}` -> job
     this.jobsById = new Map(); // job_id -> job
     this.uploads = new Map(); // localId -> upload progress state
+    this.uploadQueue = []; // queued upload items
+    this.uploadWorkerRunning = false;
     this.manualJobIds = new Set(); // job_ids started from the Download URL drawer
+    this._onEscKey = null;
     this.settingsOpen = false;
     this.uploadOpen = false;
     this.urlOpen = false;
@@ -677,11 +697,24 @@ class CivitAIMissingModelsUI {
   renderUploadListHtml() {
     if (!this.uploads.size) return "";
     const items = Array.from(this.uploads.values()).sort((a, b) => b.createdAt - a.createdAt);
-    return items
+    const isActive = (u) => u.status === "queued" || u.status === "uploading";
+    const finishedCount = items.filter((u) => !isActive(u)).length;
+    const queuedCount = items.filter((u) => u.status === "queued").length;
+    const headerHtml = `
+      <div class="cmm-list-header">
+        <span>Uploads (${items.length}${queuedCount > 0 ? ` &bull; ${queuedCount} queued` : ""})</span>
+        ${
+          finishedCount > 0
+            ? `<button type="button" class="cmm-btn cmm-btn-xs" data-clear-uploads>Clear history (${finishedCount})</button>`
+            : ""
+        }
+      </div>
+    `;
+    const rowsHtml = items
       .map((u) => {
         const fillClass =
           u.status === "completed" ? "done" : u.status === "failed" || u.status === "cancelled" ? "error" : "";
-        const active = u.status === "uploading";
+        const active = isActive(u);
         return `
           <div class="cmm-upload-item">
             <div class="cmm-progress-meta">
@@ -689,18 +722,28 @@ class CivitAIMissingModelsUI {
                 <strong>${escapeHtml(u.filename)}</strong>
                 <span class="cmm-pill" style="margin-left:4px;">models/${escapeHtml(u.folder)}/</span>
               </span>
-              ${
-                active
-                  ? `<button type="button" class="cmm-btn cmm-btn-danger" data-cancel-upload="${escapeHtml(u.id)}">Cancel</button>`
-                  : `<span class="cmm-pill ${u.status === "completed" ? "cmm-pill-ok" : "cmm-pill-red"}">${escapeHtml(u.status.toUpperCase())}</span>`
-              }
+              <span style="display:inline-flex;align-items:center;gap:6px;">
+                ${
+                  u.status === "queued"
+                    ? `<span class="cmm-pill cmm-pill-blue">QUEUED</span>
+                       <button type="button" class="cmm-btn cmm-btn-danger cmm-btn-xs" data-cancel-upload="${escapeHtml(u.id)}">Cancel</button>`
+                    : active
+                    ? `<button type="button" class="cmm-btn cmm-btn-danger cmm-btn-xs" data-cancel-upload="${escapeHtml(u.id)}">Cancel</button>`
+                    : `<span class="cmm-pill ${u.status === "completed" ? "cmm-pill-ok" : "cmm-pill-red"}">${escapeHtml(u.status.toUpperCase())}</span>
+                       <button type="button" class="cmm-dismiss-btn" data-dismiss-upload="${escapeHtml(u.id)}" title="Remove from list">&times;</button>`
+                }
+              </span>
             </div>
             <div class="cmm-progress-bar-bg">
               <div class="cmm-progress-bar-fill ${fillClass}" style="width: ${u.percent || 0}%"></div>
             </div>
             <div class="cmm-progress-meta">
               <span>
-                ${formatBytes(u.sentBytes)} / ${formatBytes(u.totalBytes)} (${u.percent || 0}%)
+                ${
+                  u.status === "queued"
+                    ? `Waiting in queue &bull; ${formatBytes(u.totalBytes)}`
+                    : `${formatBytes(u.sentBytes)} / ${formatBytes(u.totalBytes)} (${u.percent || 0}%)`
+                }
                 ${u.speed ? `&bull; ${escapeHtml(u.speed)}` : ""}
                 ${u.error ? `&bull; <span style="color:#ff7b72">${escapeHtml(u.error)}</span>` : ""}
               </span>
@@ -709,28 +752,60 @@ class CivitAIMissingModelsUI {
         `;
       })
       .join("");
+    return headerHtml + rowsHtml;
   }
 
-  updateUploadListInDom() {
-    if (!this.modalOverlay) return;
-    const container = this.modalOverlay.querySelector("[data-upload-list]");
+  bindUploadListHandlers(container) {
     if (!container) return;
-    container.innerHTML = this.renderUploadListHtml();
+    container.querySelector("[data-clear-uploads]")?.addEventListener("click", () => this.clearFinishedUploads());
     container.querySelectorAll("[data-cancel-upload]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const id = btn.getAttribute("data-cancel-upload");
         if (id) this.cancelUpload(id);
       });
     });
+    container.querySelectorAll("[data-dismiss-upload]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-dismiss-upload");
+        if (id) this.dismissUpload(id);
+      });
+    });
+  }
+
+  updateUploadListInDom() {
+    if (!this.modalOverlay) return;
+    const container = this.modalOverlay.querySelector("[data-upload-list]");
+    if (!container) return;
+    const prevScroll = container.scrollTop;
+    container.innerHTML = this.renderUploadListHtml();
+    this.bindUploadListHandlers(container);
+    container.scrollTop = prevScroll;
+  }
+
+  dismissUpload(localId) {
+    const state = this.uploads.get(localId);
+    if (!state || state.status === "uploading" || state.status === "queued") return;
+    this.uploads.delete(localId);
+    this.updateUploadListInDom();
+  }
+
+  clearFinishedUploads() {
+    for (const [id, state] of this.uploads.entries()) {
+      if (state.status !== "uploading" && state.status !== "queued") {
+        this.uploads.delete(id);
+      }
+    }
+    this.updateUploadListInDom();
   }
 
   async cancelUpload(localId) {
     const state = this.uploads.get(localId);
-    if (!state || state.status !== "uploading") return;
+    if (!state || (state.status !== "uploading" && state.status !== "queued")) return;
     state.cancelled = true;
     state.status = "cancelled";
     state.error = "Cancelled by user";
     state.speed = "";
+    this.uploadQueue = this.uploadQueue.filter((item) => item.state.id !== localId);
     this.updateUploadListInDom();
     if (state.serverUploadId) {
       try {
@@ -745,38 +820,71 @@ class CivitAIMissingModelsUI {
   }
 
   async uploadFiles(fileList, overrides = {}) {
-    const files = Array.from(fileList || []);
+    const files = Array.from(fileList || []).filter(Boolean);
     if (!files.length) return;
-    if (!this.uploadOpen) {
-      this.uploadOpen = true;
-      this.renderModalContent();
-    }
-    for (const file of files) {
-      await this.uploadSingleFile(file, overrides);
-    }
-  }
 
-  async uploadSingleFile(file, overrides = {}) {
     const folder = overrides.folder || this.uploadFolder || "loras";
     const subfolder = overrides.subfolder !== undefined ? overrides.subfolder : this.uploadSubfolder || "";
     const overwrite = overrides.overwrite !== undefined ? overrides.overwrite : this.uploadOverwrite;
-    const localId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-    const state = {
-      id: localId,
-      serverUploadId: null,
-      filename: subfolder ? `${subfolder.replace(/^\/+|\/+$/g, "")}/${file.name}` : file.name,
-      folder,
-      totalBytes: file.size,
-      sentBytes: 0,
-      percent: 0,
-      speed: "",
-      status: "uploading",
-      error: "",
-      cancelled: false,
-      createdAt: Date.now(),
-    };
-    this.uploads.set(localId, state);
+    const baseTs = Date.now();
+    files.forEach((file, idx) => {
+      const localId = `up-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 8)}`;
+      const state = {
+        id: localId,
+        serverUploadId: null,
+        filename: subfolder ? `${subfolder.replace(/^\/+|\/+$/g, "")}/${file.name}` : file.name,
+        folder,
+        totalBytes: file.size,
+        sentBytes: 0,
+        percent: 0,
+        speed: "",
+        status: "queued",
+        error: "",
+        cancelled: false,
+        createdAt: baseTs + idx,
+      };
+      this.uploads.set(localId, state);
+      this.uploadQueue.push({ state, file, folder, subfolder, overwrite });
+    });
+
+    if (!this.uploadOpen) {
+      this.uploadOpen = true;
+      this.renderModalContent();
+    } else {
+      this.updateUploadListInDom();
+    }
+
+    if (!this.uploadWorkerRunning) {
+      await this._processUploadQueue();
+    }
+  }
+
+  async _processUploadQueue() {
+    if (this.uploadWorkerRunning) return;
+    this.uploadWorkerRunning = true;
+    let completedAny = false;
+
+    try {
+      while (this.uploadQueue.length > 0) {
+        const item = this.uploadQueue.shift();
+        if (!item || item.state.cancelled) continue;
+        const ok = await this._uploadQueuedItem(item);
+        if (ok) completedAny = true;
+      }
+    } finally {
+      this.uploadWorkerRunning = false;
+    }
+
+    if (completedAny) {
+      await this.refreshComfyNodeLists();
+      await this.scanCurrentWorkflow({ showToast: false });
+    }
+  }
+
+  async _uploadQueuedItem({ state, file, folder, subfolder, overwrite }) {
+    if (state.cancelled) return false;
+    state.status = "uploading";
     this.updateUploadListInDom();
 
     try {
@@ -795,7 +903,7 @@ class CivitAIMissingModelsUI {
       const startedAt = performance.now();
 
       for (let offset = 0; offset < file.size; offset += chunkSize) {
-        if (state.cancelled) return;
+        if (state.cancelled) return false;
         const slice = file.slice(offset, Math.min(offset + chunkSize, file.size));
         const resp = await api.fetchApi(
           `${API_BASE}/upload/chunk?upload_id=${encodeURIComponent(init.upload_id)}&offset=${offset}`,
@@ -809,7 +917,7 @@ class CivitAIMissingModelsUI {
         if (!resp.ok) {
           throw new Error(chunkData.error || `Chunk upload failed (HTTP ${resp.status})`);
         }
-        if (state.cancelled) return;
+        if (state.cancelled) return false;
 
         state.sentBytes = Math.min(file.size, offset + slice.size);
         state.percent = file.size > 0 ? Math.min(100, Math.round((state.sentBytes / file.size) * 100)) : 100;
@@ -818,7 +926,7 @@ class CivitAIMissingModelsUI {
         this.updateUploadListInDom();
       }
 
-      if (state.cancelled) return;
+      if (state.cancelled) return false;
       await this.apiJson("/upload/complete", {
         method: "POST",
         body: JSON.stringify({ upload_id: init.upload_id }),
@@ -829,11 +937,9 @@ class CivitAIMissingModelsUI {
       state.sentBytes = file.size;
       state.speed = "";
       this.updateUploadListInDom();
-
-      await this.refreshComfyNodeLists();
-      await this.scanCurrentWorkflow({ showToast: false });
+      return true;
     } catch (err) {
-      if (state.cancelled) return;
+      if (state.cancelled) return false;
       state.status = "failed";
       state.speed = "";
       state.error = err.message || String(err);
@@ -844,6 +950,7 @@ class CivitAIMissingModelsUI {
           body: JSON.stringify({ upload_id: state.serverUploadId }),
         }).catch(() => {});
       }
+      return false;
     }
   }
 
@@ -927,7 +1034,19 @@ class CivitAIMissingModelsUI {
       .filter(Boolean)
       .sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
     if (!jobs.length) return "";
-    return jobs
+    const isActive = (j) => ["queued", "resolving", "downloading"].includes(j.status);
+    const finishedCount = jobs.filter((j) => !isActive(j)).length;
+    const headerHtml = `
+      <div class="cmm-list-header">
+        <span>URL Downloads (${jobs.length})</span>
+        ${
+          finishedCount > 0
+            ? `<button type="button" class="cmm-btn cmm-btn-xs" data-clear-manual-downloads>Clear history (${finishedCount})</button>`
+            : ""
+        }
+      </div>
+    `;
+    const rowsHtml = jobs
       .map(
         (job) => `
           <div class="cmm-upload-item">
@@ -936,25 +1055,72 @@ class CivitAIMissingModelsUI {
                 <strong>${escapeHtml(job.filename)}</strong>
                 <span class="cmm-pill" style="margin-left:4px;">models/${escapeHtml(job.folder)}/</span>
               </span>
+              ${
+                !isActive(job)
+                  ? `<button type="button" class="cmm-dismiss-btn" data-dismiss-manual-job="${escapeHtml(job.job_id)}" title="Remove from list">&times;</button>`
+                  : ""
+              }
             </div>
             ${this.renderProgressHtml(job)}
           </div>
         `
       )
       .join("");
+    return headerHtml + rowsHtml;
   }
 
-  updateManualDownloadsInDom() {
-    if (!this.modalOverlay) return;
-    const container = this.modalOverlay.querySelector("[data-manual-downloads]");
+  bindManualDownloadHandlers(container) {
     if (!container) return;
-    container.innerHTML = this.renderManualDownloadsHtml();
+    container
+      .querySelector("[data-clear-manual-downloads]")
+      ?.addEventListener("click", () => this.clearFinishedManualDownloads());
     container.querySelectorAll("[data-cancel-job]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const jobId = btn.getAttribute("data-cancel-job");
         if (jobId) this.cancelDownload(jobId);
       });
     });
+    container.querySelectorAll("[data-dismiss-manual-job]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const jobId = btn.getAttribute("data-dismiss-manual-job");
+        if (jobId) this.dismissManualDownload(jobId);
+      });
+    });
+  }
+
+  updateManualDownloadsInDom() {
+    if (!this.modalOverlay) return;
+    const container = this.modalOverlay.querySelector("[data-manual-downloads]");
+    if (!container) return;
+    const prevScroll = container.scrollTop;
+    container.innerHTML = this.renderManualDownloadsHtml();
+    this.bindManualDownloadHandlers(container);
+    container.scrollTop = prevScroll;
+  }
+
+  dismissManualDownload(jobId) {
+    const job = this.jobsById.get(jobId);
+    if (job && ["queued", "resolving", "downloading"].includes(job.status)) return;
+    this.manualJobIds.delete(jobId);
+    this.jobsById.delete(jobId);
+    this.updateManualDownloadsInDom();
+    this.apiJson(`/downloads/${encodeURIComponent(jobId)}`, { method: "DELETE" }).catch(() => {});
+  }
+
+  clearFinishedManualDownloads() {
+    const toRemove = [];
+    for (const jobId of this.manualJobIds) {
+      const job = this.jobsById.get(jobId);
+      if (!job || !["queued", "resolving", "downloading"].includes(job.status)) {
+        toRemove.push(jobId);
+      }
+    }
+    for (const jobId of toRemove) {
+      this.manualJobIds.delete(jobId);
+      this.jobsById.delete(jobId);
+      this.apiJson(`/downloads/${encodeURIComponent(jobId)}`, { method: "DELETE" }).catch(() => {});
+    }
+    this.updateManualDownloadsInDom();
   }
 
   renderUrlPanelHtml(uploadFolders, aria2Available) {
@@ -1090,11 +1256,28 @@ class CivitAIMissingModelsUI {
       overlay.addEventListener("click", (e) => {
         if (e.target === overlay) this.closeModal();
       });
+      overlay.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      overlay.addEventListener("drop", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
       const modal = document.createElement("div");
       modal.className = "cmm-modal";
       overlay.appendChild(modal);
       document.body.appendChild(overlay);
       this.modalOverlay = overlay;
+
+      this._onEscKey = (e) => {
+        if (e.key === "Escape" && this.modalOverlay) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeModal();
+        }
+      };
+      document.addEventListener("keydown", this._onEscKey, true);
     }
 
     this.renderModalContent();
@@ -1104,6 +1287,10 @@ class CivitAIMissingModelsUI {
   }
 
   closeModal() {
+    if (this._onEscKey) {
+      document.removeEventListener("keydown", this._onEscKey, true);
+      this._onEscKey = null;
+    }
     if (this.modalOverlay) {
       this.modalOverlay.remove();
       this.modalOverlay = null;
@@ -1113,8 +1300,8 @@ class CivitAIMissingModelsUI {
   renderModalContent() {
     if (!this.modalOverlay) return;
     const modal = this.modalOverlay.querySelector(".cmm-modal");
-    const prevBody = modal.querySelector(".cmm-body");
-    const savedScrollTop = prevBody ? prevBody.scrollTop : 0;
+    const prevScrollEl = modal.querySelector(".cmm-scroll-container") || modal.querySelector(".cmm-body");
+    const savedScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
     const cfg = this.status.config || {};
     const aria2 = this.status.aria2 || {};
     const domains = cfg.domains || ["https://civitai.com", "https://civitai.red"];
@@ -1192,6 +1379,7 @@ class CivitAIMissingModelsUI {
           : ""
       }
 
+      <div class="cmm-scroll-container">
       ${this.urlOpen ? this.renderUrlPanelHtml(uploadFolders, aria2.available) : ""}
 
       ${
@@ -1302,6 +1490,7 @@ class CivitAIMissingModelsUI {
             : this.missing.map((m) => this.renderModelCardHtml(m, aria2.available)).join("")
         }
       </div>
+      </div>
 
       <div class="cmm-footer">
         <span>Referenced: ${this.totalReferenced} &bull; Missing: ${this.missing.length}</span>
@@ -1312,9 +1501,9 @@ class CivitAIMissingModelsUI {
     `;
 
     this.bindModalHandlers(modal);
-    const nextBody = modal.querySelector(".cmm-body");
-    if (nextBody && savedScrollTop > 0) {
-      nextBody.scrollTop = savedScrollTop;
+    const nextScrollEl = modal.querySelector(".cmm-scroll-container") || modal.querySelector(".cmm-body");
+    if (nextScrollEl && savedScrollTop > 0) {
+      nextScrollEl.scrollTop = savedScrollTop;
     }
   }
 
@@ -1530,6 +1719,7 @@ class CivitAIMissingModelsUI {
     modal.querySelector('[data-act="start-url-download"]')?.addEventListener("click", () => {
       this.startManualUrlDownload();
     });
+    this.bindManualDownloadHandlers(modal.querySelector("[data-manual-downloads]"));
 
     // Upload panel controls
     const folderSel = modal.querySelector("[data-upload-folder]");
@@ -1565,25 +1755,32 @@ class CivitAIMissingModelsUI {
     }
     if (dropzone) {
       dropzone.addEventListener("click", () => fileInput?.click());
-      dropzone.addEventListener("dragover", (e) => {
+      dropzone.addEventListener("dragenter", (e) => {
         e.preventDefault();
+        e.stopPropagation();
         dropzone.classList.add("dragover");
       });
-      dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+      dropzone.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.add("dragover");
+      });
+      dropzone.addEventListener("dragleave", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.remove("dragover");
+      });
       dropzone.addEventListener("drop", (e) => {
         e.preventDefault();
+        e.stopPropagation();
         dropzone.classList.remove("dragover");
-        if (e.dataTransfer?.files?.length) {
-          this.uploadFiles(e.dataTransfer.files);
+        const dropped = extractDroppedFiles(e.dataTransfer);
+        if (dropped.length) {
+          this.uploadFiles(dropped);
         }
       });
     }
-    modal.querySelectorAll("[data-cancel-upload]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.getAttribute("data-cancel-upload");
-        if (id) this.cancelUpload(id);
-      });
-    });
+    this.bindUploadListHandlers(modal.querySelector("[data-upload-list]"));
 
     const settingsForm = modal.querySelector("[data-settings-form]");
     if (settingsForm) {
@@ -1654,7 +1851,7 @@ class CivitAIMissingModelsUI {
       });
     });
 
-    modal.querySelectorAll("[data-cancel-job]").forEach((btn) => {
+    modal.querySelectorAll(".cmm-body [data-cancel-job]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const jobId = btn.getAttribute("data-cancel-job");
         if (jobId) this.cancelDownload(jobId);
